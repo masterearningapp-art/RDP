@@ -1,245 +1,124 @@
 
-name: Secure Windows Environment
+name: RDP
 
 on:
   workflow_dispatch:
 
-permissions:
-  contents: read
-
-concurrency:
-  group: windows-environment
-  cancel-in-progress: true
-
 jobs:
-  windows-setup:
-    name: Windows Setup and Verification
+  secure-rdp:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 3600
 
     steps:
-
-      # 1. Validate Configuration
-      - name: Validate Configuration
-        shell: powershell
+      - name: Configure Core RDP Settings
         run: |
-          $ErrorActionPreference = "Stop"
+          # Enable Remote Desktop and disable Network Level Authentication (if needed)
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                             -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "SecurityLayer" -Value 0 -Force
 
-          Write-Host "================================"
-          Write-Host "WINDOWS ENVIRONMENT VALIDATION"
-          Write-Host "================================"
+          # Remove any existing rule with the same name to avoid duplication
+          netsh advfirewall firewall delete rule name="RDP-Tailscale"
+          
+          # For testing, allow any incoming connection on port 3389
+          netsh advfirewall firewall add rule name="RDP-Tailscale" `
+            dir=in action=allow protocol=TCP localport=3389
 
-          if ($env:RUNNER_OS -ne "Windows") {
-            throw "Windows Runner required."
+          # (Optional) Restart the Remote Desktop service to ensure changes take effect
+          Restart-Service -Name TermService -Force
+
+      - name: Create RDP User with Secure Password
+        shell: powershell
+        env:
+          RDP_USER: ${{ secrets.RDP_USERNAME }}
+          RDP_PASS: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:RDP_USER)) {
+              throw "RDP_USERNAME secret is missing"
           }
 
-          Write-Host "Runner OS: $env:RUNNER_OS"
-          Write-Host "Runner Name: $env:RUNNER_NAME"
-          Write-Host "Configuration validated."
-
-      # 2. Windows System Information
-      - name: Windows System Information
-        shell: powershell
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          $computer = Get-ComputerInfo
-
-          Write-Host "Computer Name:"
-          Write-Host $env:COMPUTERNAME
-
-          Write-Host "Windows Product:"
-          Write-Host $computer.WindowsProductName
-
-          Write-Host "Windows Version:"
-          Write-Host $computer.WindowsVersion
-
-          Write-Host "System Architecture:"
-          Write-Host $computer.OsArchitecture
-
-      # 3. Administrator Permission Check
-      - name: Check Administrator Permissions
-        shell: powershell
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-
-          $principal = New-Object Security.Principal.WindowsPrincipal(
-            $identity
-          )
-
-          $isAdmin = $principal.IsInRole(
-            [Security.Principal.WindowsBuiltInRole]::Administrator
-          )
-
-          Write-Host "Administrator Access: $isAdmin"
-
-          if (-not $isAdmin) {
-            Write-Host "Some system-level installations may be unavailable."
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASS)) {
+              throw "RDP_PASSWORD secret is missing"
           }
 
-      # 4. PowerShell Configuration
-      - name: PowerShell Configuration
-        shell: powershell
-        run: |
-          $ErrorActionPreference = "Stop"
+          $securePass = ConvertTo-SecureString $env:RDP_PASS -AsPlainText -Force
 
-          Write-Host "PowerShell Version:"
-          $PSVersionTable
+          $existingUser = Get-LocalUser -Name $env:RDP_USER -ErrorAction SilentlyContinue
 
-          Write-Host "Execution Policy:"
-          Get-ExecutionPolicy -List
-
-      # 5. Network Connectivity Check
-      - name: Network Connectivity
-        shell: powershell
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          $targets = @(
-            "github.com",
-            "api.github.com",
-            "www.microsoft.com"
-          )
-
-          foreach ($target in $targets) {
-
-            Write-Host "Checking $target"
-
-            $result = Test-NetConnection `
-              -ComputerName $target `
-              -Port 443 `
-              -WarningAction SilentlyContinue
-
-            if (-not $result.TcpTestSucceeded) {
-              throw "Network connection failed: $target"
-            }
-
-            Write-Host "$target connection successful."
-          }
-
-      # 6. Git Installation Verification
-      - name: Git Verification
-        shell: powershell
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          $git = Get-Command git -ErrorAction SilentlyContinue
-
-          if (-not $git) {
-            throw "Git is not installed."
-          }
-
-          git --version
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Git verification failed."
-          }
-
-          Write-Host "Git verification successful."
-
-      # 7. 7-Zip Installation and Verification
-      - name: Install and Verify 7-Zip
-        shell: powershell
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          $zip = "$env:ProgramFiles\7-Zip\7z.exe"
-
-          if (-not (Test-Path $zip)) {
-
-            Write-Host "Installing 7-Zip..."
-
-            $winget = Get-Command winget `
-              -ErrorAction SilentlyContinue
-
-            if ($winget) {
-              winget install `
-                --id 7zip.7zip `
-                --silent `
-                --accept-package-agreements `
-                --accept-source-agreements
-            }
-          }
-
-          if (Test-Path $zip) {
-            & $zip
-            Write-Host "7-Zip verification successful."
+          if ($existingUser) {
+              Set-LocalUser -Name $env:RDP_USER -Password $securePass
           } else {
-            Write-Host "7-Zip installation was unavailable."
+              New-LocalUser -Name $env:RDP_USER -Password $securePass -AccountNeverExpires
           }
 
-      # 8. Storage and Memory Information
-      - name: System Resource Information
-        shell: powershell
+          Add-LocalGroupMember -Group "Administrators" -Member $env:RDP_USER -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $env:RDP_USER -ErrorAction SilentlyContinue
+
+          Write-Host "RDP user configured successfully."
+
+      - name: Install Tailscale
         run: |
-          $ErrorActionPreference = "Stop"
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+          
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
 
-          Write-Host "Disk Information:"
-
-          Get-CimInstance Win32_LogicalDisk `
-            -Filter "DriveType=3" |
-            Select-Object DeviceID,
-              @{Name="SizeGB";Expression={[math]::Round($_.Size / 1GB, 2)}},
-              @{Name="FreeGB";Expression={[math]::Round($_.FreeSpace / 1GB, 2)}}
-
-          Write-Host "Memory Information:"
-
-          Get-CimInstance Win32_OperatingSystem |
-            Select-Object `
-              @{Name="TotalMemoryGB";Expression={[math]::Round($_.TotalVisibleMemorySize / 1MB, 2)}},
-              @{Name="FreeMemoryGB";Expression={[math]::Round($_.FreePhysicalMemory / 1MB, 2)}}
-
-          Write-Host "Processor Information:"
-
-          Get-CimInstance Win32_Processor |
-            Select-Object Name, NumberOfCores, NumberOfLogicalProcessors
-
-      # 9. Final Environment Verification
-      - name: Final Verification
-        shell: powershell
+      - name: Establish Tailscale Connection
+        env:
+          TS_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
         run: |
-          $ErrorActionPreference = "Stop"
-
-          Write-Host "================================"
-          Write-Host "FINAL ENVIRONMENT VERIFICATION"
-          Write-Host "================================"
-
-          if ($env:RUNNER_OS -ne "Windows") {
-            throw "Invalid operating system."
+          if ([string]::IsNullOrWhiteSpace($env:TS_AUTH_KEY)) {
+              throw "TAILSCALE_AUTH_KEY secret is missing"
           }
 
-          if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
-            throw "Git verification failed."
+          # Bring up Tailscale with the provided auth key and set a unique hostname
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey="$env:TS_AUTH_KEY" --hostname=gh-runner-$env:GITHUB_RUN_ID
+          
+          # Wait for Tailscale to assign an IP
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 10) {
+              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+              Start-Sleep -Seconds 5
+              $retries++
+          }
+          
+          if (-not $tsIP) {
+              Write-Error "Tailscale IP not assigned. Exiting."
+              exit 1
           }
 
-          Write-Host "Windows: OK"
-          Write-Host "Git: OK"
-          Write-Host "PowerShell: OK"
-          Write-Host "Network: OK"
-
-          Write-Host "Final verification successful."
-
-      # 10. Generate Workflow Summary
-      - name: Generate Workflow Summary
-        if: always()
-        shell: powershell
+          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+      
+      - name: Verify RDP Accessibility
         run: |
-          $status = "${{ job.status }}"
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+          
+          # Test connectivity using Test-NetConnection against the Tailscale IP on port 3389
+          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
+          if (-not $testResult.TcpTestSucceeded) {
+              Write-Error "TCP connection to RDP port 3389 failed"
+              exit 1
+          }
+          Write-Host "TCP connectivity successful!"
 
-          @"
-          # Windows Environment Report
-
-          - Runner: GitHub Hosted
-          - Operating System: Windows
-          - Computer: $env:COMPUTERNAME
-          - PowerShell: $($PSVersionTable.PSVersion)
-          - Workflow Status: $status
-
-          Environment verification report generated.
-          "@ | Out-File `
-            -FilePath $env:GITHUB_STEP_SUMMARY `
-            -Append
-
-          Write-Host "Workflow report generated."
+      - name: Maintain Connection
+        env:
+          RDP_USER: ${{ secrets.RDP_USERNAME }}
+        run: |
+          Write-Host "`n=== RDP ACCESS ==="
+          Write-Host "Address: $env:TAILSCALE_IP"
+          Write-Host "Username: $env:RDP_USER"
+          Write-Host "Password: Use the RDP_PASSWORD secret"
+          Write-Host "==================`n"
+          
+          # Keep runner active until GitHub terminates the job
+          while ($true) {
+              Write-Host "[$(Get-Date)] RDP Active"
+              Start-Sleep -Seconds 300
+          }
